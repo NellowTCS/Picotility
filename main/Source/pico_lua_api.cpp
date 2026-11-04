@@ -6,6 +6,7 @@ extern "C" {
 #include "pico_graphics.h"
 #include "pico_audio.h"
 #include "pico_input.h"
+#include "pico_mem.h"
 }
 
 #include <lua.h>
@@ -352,7 +353,7 @@ static int l_btn(lua_State* L) {
 static int l_btnp(lua_State* L) {
     if (lua_gettop(L) == 0) {
         // Return bitfield of just-pressed buttons
-        lua_pushinteger(L, INP->btn_state[0] & ~INP->btn_prev[0]);
+        lua_pushinteger(L, INP->btnp_state[0]);
     } else {
         uint8_t i = lua_tointeger(L, 1);
         uint8_t p = luaL_optinteger(L, 2, 0);
@@ -948,6 +949,50 @@ static void register_api(lua_State* L) {
     lua_pop(L, 1);
 }
 
+// Allocator for the Lua state.
+//
+// The state of a full-size cart is built from many small blocks, so the
+// default allocator would place all of them in the internal RAM of the device,
+// where there is not enough room left next to the firmware and the app. The
+// allocator below puts them in external memory (PSRAM) instead.
+//
+// The allocator also keeps track of the size of the state, which is reported by
+// pico_lua_memory_used() and pico_lua_memory_peak().
+static size_t g_lua_memory_used = 0;
+static size_t g_lua_memory_peak = 0;
+
+static void* pico_lua_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+    (void)ud;
+    if (nsize == 0) {
+        // Lua reports the size of the block that is freed
+        if (ptr != nullptr) {
+            g_lua_memory_used -= osize;
+            pico_mem_free(ptr);
+        }
+        return nullptr;
+    }
+    void* block = pico_mem_realloc(ptr, nsize);
+    if (block == nullptr) {
+        return nullptr;
+    }
+    if (ptr == nullptr) {
+        // osize is a type tag for a new block and not a size
+        g_lua_memory_used += nsize;
+    } else {
+        g_lua_memory_used = g_lua_memory_used - osize + nsize;
+    }
+    if (g_lua_memory_used > g_lua_memory_peak) {
+        g_lua_memory_peak = g_lua_memory_used;
+    }
+    return block;
+}
+
+static int pico_lua_panic(lua_State* L) {
+    const char* message = lua_tostring(L, -1);
+    PICO_LOG("lua: panic: %s", message != nullptr ? message : "unknown error");
+    return 0;  // Return to the caller, the error is not recoverable anyway
+}
+
 // Public Interface
 
 extern "C" {
@@ -956,13 +1001,16 @@ bool pico_lua_init(pico_vm_t* vm) {
     PICO_LOG("lua: init");
     g_vm = vm;
     cartdata_enabled = false;
+    g_lua_memory_used = 0;
+    g_lua_memory_peak = 0;
 
-    lua_State* L = luaL_newstate();
+    lua_State* L = lua_newstate(pico_lua_alloc, nullptr);
     if (!L) {
         PICO_LOG("lua: failed to create state");
         snprintf(vm->error_msg, sizeof(vm->error_msg), "Failed to create Lua state");
         return false;
     }
+    lua_atpanic(L, pico_lua_panic);
     
     // Provide memory to z8lua for @ % $ operators
     lua_setpico8memory(L, (const unsigned char*)&vm->ram);
@@ -985,6 +1033,14 @@ void pico_lua_shutdown(pico_vm_t* vm) {
         vm->lua_state = nullptr;
     }
     g_vm = nullptr;
+}
+
+size_t pico_lua_memory_used(void) {
+    return g_lua_memory_used;
+}
+
+size_t pico_lua_memory_peak(void) {
+    return g_lua_memory_peak;
 }
 
 bool pico_lua_load(pico_vm_t* vm, const char* code, size_t len) {

@@ -3,17 +3,31 @@
 
 #include "Picotility.h"
 
+#include "pico_lua_api.h"
+
 #include <app/event.h>
-#include <app/manager.h>
 #include <app/paths.h>
 #include <app/scheduler.h>
+#include <lvgl/devices/keyboard.h>
 #include <lvgl/widgets/toolbar.h>
+#include <tactility/delay.h>
+#include <tactility/drivers/keyboard.h>
+#include <tactility/drivers/trackball.h>
+#include <tactility/memory.h>
 
 #include <dirent.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
+
+#if defined(ESP_PLATFORM)
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#else
+#include "FreeRTOS.h"
+#include "task.h"
+#endif
 
 #define PICO_DEBUG 1
 
@@ -25,6 +39,20 @@
 
 /* ── Global instance pointer for static callbacks ────────────────────── */
 static Picotility* g_instance = nullptr;
+
+/* Log the memory situation of the device. The Lua state of a cart is the
+   biggest allocation of the app, so the remaining headroom decides whether a
+   cart can be started at all. */
+static void logMemory(const char* where) {
+    PICO_LOG("memory: %s - internal free %zu bytes, lua state %zu bytes (peak %zu)",
+             where, memory_heap_free(), pico_lua_memory_used(), pico_lua_memory_peak());
+    memory_log_stats();
+}
+
+/* How long a trackball direction stays held after the ball stopped moving. The
+   trackball reports pulses and no position, so the direction has to be released
+   by a timeout. */
+static constexpr uint32_t TRACKBALL_HOLD_MS = 150;
 
 /* ── Pre-computed PICO-8 palette in RGB565 for direct buffer writes ─── */
 static const uint16_t pico_palette_565[16] = {
@@ -46,60 +74,223 @@ static const uint16_t pico_palette_565[16] = {
     0xFDEC, /* 15: peach       */
 };
 
-/* ── Keyboard mapping ────────────────────────────────────────────────── */
-static void handle_key(pico_input_t* input, uint32_t ch, bool pressed) {
+/* ── Key mapping ──────────────────────────────────────────────────────── */
+
+/* Letters map to the same buttons in both key vocabularies. */
+static uint8_t button_for_letter(uint32_t ch) {
     switch (ch) {
-        /* Directions */
-        case 'a': case 'A': case LV_KEY_LEFT:
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_LEFT, pressed);
-            break;
-        case 'd': case 'D': case LV_KEY_RIGHT:
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_RIGHT, pressed);
-            break;
-        case 'w': case 'W': case LV_KEY_UP:
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_UP, pressed);
-            break;
-        case 's': case 'S': case LV_KEY_DOWN:
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_DOWN, pressed);
-            break;
+        case 'a': case 'A':
+            return PICO_BTN_LEFT;
+        case 'd': case 'D':
+            return PICO_BTN_RIGHT;
+        case 'w': case 'W':
+            return PICO_BTN_UP;
+        case 's': case 'S':
+            return PICO_BTN_DOWN;
         /* O button (primary action) */
         case 'z': case 'Z': case 'c': case 'C': case 'n': case 'N':
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_O, pressed);
-            break;
+            return PICO_BTN_O;
         /* X button (secondary action) */
         case 'x': case 'X': case 'v': case 'V': case 'm': case 'M':
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_X, pressed);
-            break;
+            return PICO_BTN_X;
         /* Menu */
         case 'p': case 'P':
-            pico_input_set_button(input, PICO_PLAYER_0, PICO_BTN_MENU, pressed);
-            break;
+            return PICO_BTN_MENU;
         default:
-            break;
+            return 0;
     }
 }
 
-/* ── Button mapping helpers ──────────────────────────────────────────── */
-
-static constexpr int NUM_BUTTONS = 7;
-
-static int btn_to_idx(uint8_t btn) {
-    switch (btn) {
-        case PICO_BTN_LEFT:  return 0;
-        case PICO_BTN_RIGHT: return 1;
-        case PICO_BTN_UP:    return 2;
-        case PICO_BTN_DOWN:  return 3;
-        case PICO_BTN_O:     return 4;
-        case PICO_BTN_X:     return 5;
-        case PICO_BTN_MENU:  return 6;
-        default: return -1;
+/* Keyboard devices deliver Unicode codepoints (see the CodePoint enum in
+   tactility/drivers/keyboard.h). LVGL's internal LV_KEY_* sentinels never reach
+   this path: their numeric values collide with real control codepoints, so a
+   device key would be mistaken for an LVGL key. */
+static uint8_t button_for_codepoint(uint32_t codepoint) {
+    const uint8_t letter = button_for_letter(codepoint);
+    if (letter != 0) {
+        return letter;
+    }
+    switch (codepoint) {
+        case CODEPOINT_ARROW_LEFT:
+            return PICO_BTN_LEFT;
+        case CODEPOINT_ARROW_RIGHT:
+            return PICO_BTN_RIGHT;
+        case CODEPOINT_ARROW_UP:
+            return PICO_BTN_UP;
+        case CODEPOINT_ARROW_DOWN:
+            return PICO_BTN_DOWN;
+        case CODEPOINT_ENTER:
+            return PICO_BTN_O;
+        default:
+            return 0;
     }
 }
 
-static const uint8_t all_buttons[NUM_BUTTONS] = {
-    PICO_BTN_LEFT, PICO_BTN_RIGHT, PICO_BTN_UP, PICO_BTN_DOWN,
-    PICO_BTN_O, PICO_BTN_X, PICO_BTN_MENU
+/* ── Trackball mapping ────────────────────────────────────────────────── */
+
+/* The trackball reports pulses instead of a position, so the direction of the
+   movement decides which direction button is held. The dominant axis wins. */
+static uint8_t trackball_direction(int32_t dx, int32_t dy) {
+    const int32_t absDx = dx < 0 ? -dx : dx;
+    const int32_t absDy = dy < 0 ? -dy : dy;
+    if (absDx >= absDy) {
+        if (dx > 0) return PICO_BTN_RIGHT;
+        if (dx < 0) return PICO_BTN_LEFT;
+        return 0;
+    }
+    if (dy > 0) return PICO_BTN_DOWN;
+    if (dy < 0) return PICO_BTN_UP;
+    return 0;
+}
+
+/* ── Input device discovery ───────────────────────────────────────────── */
+
+struct InputDeviceList {
+    Device* devices[PICOTILITY_MAX_INPUT_DEVICES];
+    size_t count = 0;
 };
+
+/* Collects every started device of the type that is being iterated. The device
+   reference is taken here so that the device stays alive while it is polled. */
+static bool collect_started_device(Device* device, void* context) {
+    auto* list = static_cast<InputDeviceList*>(context);
+    if (!device_is_ready(device)) {
+        return true;
+    }
+    if (list->count >= PICOTILITY_MAX_INPUT_DEVICES) {
+        return false;
+    }
+    if (device_get(device) != ERROR_NONE) {
+        return true;
+    }
+    list->devices[list->count++] = device;
+    return true;
+}
+
+void Picotility::collectInputDevices() {
+    releaseInputDevices();
+
+    InputDeviceList keyboardList;
+    device_for_each_of_type(&KEYBOARD_TYPE, &keyboardList, collect_started_device);
+    for (size_t i = 0; i < keyboardList.count; i++) {
+        keyboards[i].device = keyboardList.devices[i];
+    }
+    keyboardCount = keyboardList.count;
+
+    InputDeviceList trackballList;
+    device_for_each_of_type(&TRACKBALL_TYPE, &trackballList, collect_started_device);
+    for (size_t i = 0; i < trackballList.count; i++) {
+        trackballs[i].device = trackballList.devices[i];
+    }
+    trackballCount = trackballList.count;
+
+    PICO_LOG("input: %zu keyboard(s), %zu trackball(s)", keyboardCount, trackballCount);
+}
+
+void Picotility::releaseInputDevices() {
+    for (size_t i = 0; i < keyboardCount; i++) {
+        if (keyboards[i].device != nullptr) {
+            device_put(keyboards[i].device);
+            keyboards[i].device = nullptr;
+        }
+    }
+    keyboardCount = 0;
+
+    for (size_t i = 0; i < trackballCount; i++) {
+        if (trackballs[i].device != nullptr) {
+            device_put(trackballs[i].device);
+            trackballs[i].device = nullptr;
+        }
+    }
+    trackballCount = 0;
+}
+
+void Picotility::setDeviceIndevsEnabled(bool enabled) {
+    /* Disable all keypad indevs so LVGL never drains the polled device queues
+       while the emulator task reads them directly. Trackball indevs are created
+       as keypad-type in the firmware; keyboards too. Re-enable on return so the
+       cart list remains navigable. */
+    for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD) {
+            lv_indev_enable(indev, enabled);
+        }
+    }
+}
+
+void Picotility::resetTrackballState() {
+    for (size_t i = 0; i < trackballCount; i++) {
+        trackballs[i].heldDirection = 0;
+        trackballs[i].lastMoveTick = 0;
+    }
+    trackballClickPressed = false;
+}
+
+void Picotility::drainTrackballMovement() {
+    for (size_t i = 0; i < trackballCount; i++) {
+        int32_t dx = 0;
+        int32_t dy = 0;
+        trackball_read_delta(trackballs[i].device, &dx, &dy);
+    }
+}
+
+void Picotility::pollInputDevices() {
+    for (size_t i = 0; i < keyboardCount; i++) {
+        KeyboardKeyData data {};
+        while (keyboard_read_key(keyboards[i].device, &data) == ERROR_NONE && data.key != 0) {
+            const uint8_t button = button_for_codepoint(data.key);
+            if (button != 0) {
+                pico_input_set_button(&vm.input, PICO_PLAYER_0, button, data.pressed);
+            }
+            if (!data.continue_reading) {
+                break;
+            }
+        }
+    }
+
+    const uint32_t now = lv_tick_get();
+    bool clickPressed = false;
+    for (size_t i = 0; i < trackballCount; i++) {
+        int32_t dx = 0;
+        int32_t dy = 0;
+        if (trackball_read_delta(trackballs[i].device, &dx, &dy) != ERROR_NONE) {
+            continue;
+        }
+
+        bool pressed = false;
+        if (trackball_get_button_pressed(trackballs[i].device, &pressed) == ERROR_NONE && pressed) {
+            clickPressed = true;
+        }
+
+        /* A direction stays held until the ball comes to rest, which turns the
+           trackball into a d-pad for games that expect a held direction. The
+           button is only reported on a change of direction, so that a rolling
+           ball does not produce a press edge in every frame. */
+        const uint8_t direction = trackball_direction(dx, dy);
+        if (direction != 0) {
+            if (trackballs[i].heldDirection != direction) {
+                if (trackballs[i].heldDirection != 0) {
+                    pico_input_set_trackball_button(&vm.input, PICO_PLAYER_0,
+                                                    trackballs[i].heldDirection, false);
+                }
+                trackballs[i].heldDirection = direction;
+                pico_input_set_trackball_button(&vm.input, PICO_PLAYER_0, direction, true);
+            }
+            trackballs[i].lastMoveTick = now;
+        } else if (trackballs[i].heldDirection != 0 &&
+                   (now - trackballs[i].lastMoveTick) >= TRACKBALL_HOLD_MS) {
+            pico_input_set_trackball_button(&vm.input, PICO_PLAYER_0,
+                                            trackballs[i].heldDirection, false);
+            trackballs[i].heldDirection = 0;
+        }
+    }
+
+    /* The click is the primary action. It is only reported on a change, so that
+       the press edge is not repeated every frame. */
+    if (clickPressed != trackballClickPressed) {
+        trackballClickPressed = clickPressed;
+        pico_input_set_trackball_button(&vm.input, PICO_PLAYER_0, PICO_BTN_O, clickPressed);
+    }
+}
 
 /* ── Shadow buffer for delta rendering ───────────────────────────────── */
 static uint8_t prev_framebuffer[PICO_FRAMEBUFFER_SIZE];
@@ -199,6 +390,22 @@ void Picotility::renderDisplay(bool forceFull) {
 /* ── Return to cart select screen ────────────────────────────────────── */
 
 void Picotility::returnToMenu() {
+    stopEmulationTask();
+    pico_input_reset(&vm.input);
+    resetTrackballState();
+    /* Drain any pending keyboard events from the driver queue/state so that
+       re-enabling LVGL indevs does not immediately repeat a stuck key press. */
+    for (size_t i = 0; i < keyboardCount; i++) {
+        for (int j = 0; j < 16; j++) {
+            KeyboardKeyData data {};
+            if (keyboard_read_key(keyboards[i].device, &data) != ERROR_NONE) {
+                break;
+            }
+            if (data.key == 0 && !data.pressed) {
+                break;
+            }
+        }
+    }
     state = AppState::CartSelect;
     vm.state = PICO_VM_STOPPED;
     if (display && displayRow != nullptr) {
@@ -216,11 +423,19 @@ void Picotility::returnToMenu() {
         lv_label_set_text(statusLabel, "Select a cart:");
         lv_obj_remove_flag(statusLabel, LV_OBJ_FLAG_HIDDEN);
     }
+
+    /* The device indevs take over the input again. The movement that piled up
+       while they were disabled is dropped, so that the first trackball event
+       after the switch does not jump. */
+    drainTrackballMovement();
+    /* Re-enable after draining to avoid re-queuing release events awkwardly. */
+    setDeviceIndevsEnabled(true);
+
     if (cartList) {
         lv_obj_remove_flag(cartList, LV_OBJ_FLAG_HIDDEN);
-        lv_group_t* grp = lv_group_get_default();
+        lv_group_t* grp = lvgl_keyboard_get_app_group();
         if (grp) {
-            lv_group_remove_all_objs(grp);
+            lvgl_keyboard_set_active_group(grp);
             lv_group_add_obj(grp, cartList);
             lv_group_set_editing(grp, false);
             lv_group_focus_obj(cartList);
@@ -252,106 +467,48 @@ void Picotility::onNavigationClicked(lv_event_t* e) {
     }
 }
 
-/* ── Emulation timer callback (~30 or 60 Hz) ─────────────────────────── */
+/* ── Dedicated VM task ───────────────────────────────────────────────── */
 
-void Picotility::emuTimerCb(lv_timer_t* timer) {
-    (void)timer;
-    if (!g_instance) {
-        PICO_LOG("timer: no instance");
-        return;
-    }
-    if (g_instance->state != AppState::Running) {
-        return;
-    }
+/* The stack of the VM task is allocated from the heap, because the static task
+   API is not usable from an app: the size of StaticTask_t depends on the
+   FreeRTOS configuration of the firmware, which differs from the configuration
+   that the app is compiled against, so the firmware would write past the end of
+   the task control block that the app provides. The heap has enough room for
+   the stack, because the Lua state lives in external memory. */
+static constexpr size_t EMU_TASK_STACK_SIZE = 16 * 1024;
 
-    auto* self = g_instance;
-
-    /* Decrement key hold counters and release expired keys */
-    for (int i = 0; i < NUM_BUTTONS; i++) {
-        if (self->keyHold[i] > 0) {
-            self->keyHold[i]--;
-            if (self->keyHold[i] == 0) {
-                pico_input_set_button(&self->vm.input, PICO_PLAYER_0,
-                                      all_buttons[i], false);
-            }
+void Picotility::emuTaskMain(void* context) {
+    auto* self = static_cast<Picotility*>(context);
+    PICO_LOG("task: started");
+    while (!self->emuTaskStopRequested && self->state == AppState::Running) {
+        const uint32_t started = lv_tick_get();
+        self->pollInputDevices();
+        pico_input_update(&self->vm.input);
+        pico_vm_step(&self->vm);
+        if (self->vm.state == PICO_VM_ERROR) {
+            PICO_LOG("task: VM error: %s", pico_vm_get_error(&self->vm));
+            break;
         }
+        self->renderDisplay(false);
+
+        const uint32_t fps = self->vm.target_fps > 0 ? self->vm.target_fps : PICO_FPS_DEFAULT;
+        const uint32_t period = 1000 / fps;
+        const uint32_t elapsed = lv_tick_get() - started;
+        if (elapsed < period) delay_millis(period - elapsed);
+        else taskYIELD();
     }
-
-    /* Update input state (copies current -> previous for btnp) */
-    pico_input_update(&self->vm.input);
-
-    /* Step the VM (calls _update/_draw in Lua) */
-    pico_vm_step(&self->vm);
-
-    if ((self->vm.frame_count % 60) == 0) {
-        PICO_LOG("frame: %lu state=%d", (unsigned long)self->vm.frame_count,
-                 (int)self->vm.state);
-    }
-
-    /* Check for VM error — show error and return to menu */
-    if (self->vm.state == PICO_VM_ERROR) {
-        if (self->statusLabel) {
-            const char* err = pico_vm_get_error(&self->vm);
-            lv_label_set_text_fmt(self->statusLabel, "Error: %s",
-                                  err && err[0] ? err : "unknown");
-        }
-        self->state = AppState::CartSelect;
-        if (self->canvas) lv_obj_add_flag(self->canvas, LV_OBJ_FLAG_HIDDEN);
-        if (self->cartList) lv_obj_remove_flag(self->cartList, LV_OBJ_FLAG_HIDDEN);
-        if (self->statusLabel) lv_obj_remove_flag(self->statusLabel, LV_OBJ_FLAG_HIDDEN);
-        lv_group_t* grp = lv_group_get_default();
-        if (grp) lv_group_set_editing(grp, false);
-        return;
-    }
-
-    /* Render if anything changed */
-    self->renderDisplay(false);
+    PICO_LOG("task: stopped at frame=%lu", (unsigned long)self->vm.frame_count);
+    self->emuTask = nullptr;
+    vTaskDelete(nullptr);
 }
 
-/* ── Key event handler ───────────────────────────────────────────────── */
-
-void Picotility::onKeyEvent(lv_event_t* e) {
-    if (!g_instance) {
-        PICO_LOG("key: no instance");
-        return;
-    }
-    if (g_instance->state != AppState::Running) {
-        PICO_LOG("key: not running (state=%d)", (int)g_instance->state);
-        return;
-    }
-
-    auto* self = g_instance;
-    lv_event_code_t code = lv_event_get_code(e);
-
-    if (code == LV_EVENT_KEY) {
-        uint32_t key = lv_event_get_key(e);
-        PICO_LOG("key: press key=%lu", (unsigned long)key);
-
-        /* Save previous state, apply key, find which button changed */
-        uint8_t prev = self->vm.input.btn_state[PICO_PLAYER_0];
-        handle_key(&self->vm.input, key, true);
-        uint8_t curr = self->vm.input.btn_state[PICO_PLAYER_0];
-        uint8_t changed = (curr ^ prev) & curr; /* newly pressed bits */
-
-        for (int i = 0; i < NUM_BUTTONS; i++) {
-            if (changed & all_buttons[i]) {
-                self->keyHold[i] = KEY_HOLD_FRAMES;
-            }
-        }
-    } else if (code == LV_EVENT_RELEASED) {
-        uint32_t key = lv_event_get_key(e);
-        handle_key(&self->vm.input, key, false);
-        
-        /* Accelerate release: clear after next frame's cycles */
-        for (int i = 0; i < NUM_BUTTONS; i++) {
-            if (self->keyHold[i] > 1) {
-                self->keyHold[i] = 1;
-            }
-        }
-    }
+void Picotility::stopEmulationTask() {
+    if (emuTask == nullptr) return;
+    emuTaskStopRequested = true;
+    while (emuTask != nullptr) delay_millis(1);
 }
 
-/* Touch event handler */
+/* ── Touch event handler ─────────────────────────────────────────────── */
 
 void Picotility::onTouchEvent(lv_event_t* e) {
     if (!g_instance) return;
@@ -382,6 +539,7 @@ void Picotility::onTouchEvent(lv_event_t* e) {
 
 void Picotility::startCartFromPath(const char* path) {
     PICO_LOG("startCart: loading %s", path);
+    logMemory("before cart load");
     if (!pico_vm_load_cart(&vm, path)) {
         const char* err = pico_vm_get_error(&vm);
         PICO_LOG("startCart: load failed: %s", err ? err : "unknown");
@@ -394,6 +552,7 @@ void Picotility::startCartFromPath(const char* path) {
         }
         return;
     }
+    logMemory("after cart load");
 
     /* Start the VM */
     pico_vm_run(&vm);
@@ -409,26 +568,45 @@ void Picotility::startCartFromPath(const char* path) {
 
     /* Isolate gameplay input from the app's navigation group. This prevents
        Tab/arrow keys from moving focus through the cart UI while playing. */
-    lv_group_t* grp = lv_group_get_default();
+    lv_group_t* grp = gameGroup;
     if (grp) {
-        lv_group_remove_all_objs(grp);
+        lvgl_keyboard_set_active_group(grp);
         lv_group_add_obj(grp, canvas);
         lv_group_focus_obj(canvas);
         lv_group_set_editing(grp, true);
     }
 
+    /* The emulator task reads the keyboard and trackball devices itself. Their
+       LVGL indevs are disabled, because an enabled indev would drain the same
+       device queue first and the game would never see the events. */
+    collectInputDevices();
+    pico_input_reset(&vm.input);
+    resetTrackballState();
+    drainTrackballMovement();
+    setDeviceIndevsEnabled(false);
+
     /* Reset shadow buffer */
     memset(prev_framebuffer, 0xFF, sizeof(prev_framebuffer));
-    memset(keyHold, 0, sizeof(keyHold));
-
-    memset(displayRow, 0, sizeof(displayRow));
+    if (displayRow != nullptr) {
+        memset(displayRow, 0, static_cast<size_t>(renderWidth) * DISPLAY_BUFFER_ROWS * sizeof(*displayRow));
+    }
     renderDisplay(false);
 
-    /* Update timer period based on cart's target FPS */
-    if (emuTimer) {
-        uint32_t period = 1000 / (vm.target_fps > 0 ? vm.target_fps : 30);
-        lv_timer_set_period(emuTimer, period);
+    emuTaskStopRequested = false;
+    TaskHandle_t task = nullptr;
+    if (xTaskCreate(emuTaskMain, "picotility_vm", EMU_TASK_STACK_SIZE / sizeof(StackType_t), this, 1, &task) != pdPASS) {
+        PICO_LOG("task: failed to start");
+        logMemory("after task creation failure");
+        /* The cart is loaded, but there is no room for the task that runs it.
+           Put the app back into the cart list and report the problem. */
+        returnToMenu();
+        if (statusLabel) {
+            lv_label_set_text(statusLabel, "Error: not enough memory");
+        }
+        return;
     }
+    emuTask = task;
+    logMemory("after task creation");
 }
 
 /* ── Cart selected callback ──────────────────────────────────────────── */
@@ -507,7 +685,7 @@ void Picotility::buildCartList(lv_obj_t* list) {
 /* ── App lifecycle ───────────────────────────────────────────────────── */
 
 void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
-    (void)app;
+    appInstanceId = app;
     PICO_LOG("lifecycle: onShow");
     g_instance = this;
 
@@ -518,7 +696,9 @@ void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
     canvas = nullptr;
     statusLabel = nullptr;
     cartList = nullptr;
-    emuTimer = nullptr;
+    gameGroup = lv_group_create();
+    emuTask = nullptr;
+    emuTaskStopRequested = false;
     initialized = false;
     displayOffsetX = 0;
     displayOffsetY = 0;
@@ -534,6 +714,7 @@ void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
 
     if (device_get_first_active_by_type(&DISPLAY_TYPE, &display) == ERROR_NONE) {
     }
+    collectInputDevices();
 
     /* Initialize VM */
     if (!pico_vm_init(&vm)) {
@@ -541,6 +722,7 @@ void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
         lv_label_set_text(lbl, "Failed to initialize PICO-8 VM");
         return;
     }
+    logMemory("app start");
     initialized = true;
 
     lv_obj_remove_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
@@ -581,12 +763,10 @@ void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
     lv_obj_set_width(canvas, LV_PCT(100));
     lv_obj_set_flex_grow(canvas, 1);
 
-    /* Key input on canvas */
+    /* Touch input on canvas */
     lv_obj_add_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
-    lv_group_t* grp = lv_group_get_default();
+    lv_group_t* grp = lvgl_keyboard_get_app_group();
     if (grp) lv_group_add_obj(grp, canvas);
-    lv_obj_add_event_cb(canvas, onKeyEvent, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(canvas, onKeyEvent, LV_EVENT_RELEASED, nullptr);
     lv_obj_add_event_cb(canvas, onTouchEvent, LV_EVENT_PRESSED, nullptr);
     lv_obj_add_event_cb(canvas, onTouchEvent, LV_EVENT_RELEASED, nullptr);
     lv_obj_add_event_cb(canvas, onTouchEvent, LV_EVENT_PRESSING, nullptr);
@@ -621,29 +801,24 @@ void Picotility::onShow(AppInstanceId app, lv_obj_t* parent) {
     lv_obj_add_flag(canvas, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(cartList, LV_OBJ_FLAG_HIDDEN);
     if (grp) {
-        lv_group_remove_all_objs(grp);
         lv_group_add_obj(grp, cartList);
         lv_group_focus_obj(cartList);
         lv_group_set_editing(grp, false);
     }
 
-    /* Emulation timer (starts paused — only runs when Running) */
-    emuTimer = lv_timer_create(emuTimerCb, 1000 / PICO_FPS_DEFAULT, nullptr);
-
     /* Seed random */
     srand((unsigned)lv_tick_get());
 }
 
-Picotility::Picotility() = default;
+Picotility::Picotility(AppInstanceId app) : appInstanceId(app) {}
 
 void Picotility::onHide() {
     PICO_LOG("lifecycle: onHide state=%d frame=%lu",
              (int)state, (unsigned long)vm.frame_count);
 
-    if (emuTimer) {
-        lv_timer_delete(emuTimer);
-        emuTimer = nullptr;
-    }
+    stopEmulationTask();
+    pico_input_reset(&vm.input);
+    resetTrackballState();
     if (initialized) {
         pico_vm_shutdown(&vm);
         initialized = false;
@@ -651,6 +826,13 @@ void Picotility::onHide() {
     if (display) {
         device_put(display);
         display = nullptr;
+    }
+    setDeviceIndevsEnabled(true);
+    releaseInputDevices();
+    if (gameGroup) {
+        lvgl_keyboard_set_active_group(lvgl_keyboard_get_app_group());
+        lv_group_delete(gameGroup);
+        gameGroup = nullptr;
     }
     free(displayRow);
     displayRow = nullptr;
@@ -669,7 +851,7 @@ void Picotility::onHide() {
 
 void Picotility::createWidgets(lv_obj_t* parent, void* userData) {
     auto* app = static_cast<Picotility*>(userData);
-    app->onShow(0, parent);
+    app->onShow(app->appInstanceId, parent);
 }
 
 void Picotility::destroyWidgets(void* userData) {

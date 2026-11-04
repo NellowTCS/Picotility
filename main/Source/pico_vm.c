@@ -3,6 +3,7 @@
 
 #include "pico_vm.h"
 #include "pico_lua_api.h"
+#include "pico_mem.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,7 @@ bool pico_vm_init(pico_vm_t* vm) {
     pico_audio_init(&vm->audio, &vm->ram);
     pico_input_init(&vm->input, &vm->ram);
     
-    vm->lua_code = malloc(LUA_CODE_BUFFER_SIZE);
+    vm->lua_code = pico_mem_alloc(LUA_CODE_BUFFER_SIZE);
     if (!vm->lua_code) {
         snprintf(vm->error_msg, sizeof(vm->error_msg), "Failed to allocate Lua buffer");
         return false;
@@ -36,7 +37,7 @@ bool pico_vm_init(pico_vm_t* vm) {
     
     // Initialize Lua state
     if (!pico_lua_init(vm)) {
-        free(vm->lua_code);
+        pico_mem_free(vm->lua_code);
         vm->lua_code = NULL;
         return false;
     }
@@ -50,14 +51,14 @@ void pico_vm_shutdown(pico_vm_t* vm) {
     pico_lua_shutdown(vm);
     
     if (vm->lua_code) {
-        free(vm->lua_code);
+        pico_mem_free(vm->lua_code);
         vm->lua_code = NULL;
     }
     
     pico_audio_shutdown(&vm->audio);
 }
 
-void pico_vm_reset(pico_vm_t* vm) {
+bool pico_vm_reset(pico_vm_t* vm) {
     pico_ram_reset(&vm->ram);
     pico_graphics_reset(&vm->graphics);
     pico_audio_reset(&vm->audio);
@@ -70,11 +71,17 @@ void pico_vm_reset(pico_vm_t* vm) {
 
     // Recreate Lua state so globals from the previous cart don't pollute the new one
     pico_lua_shutdown(vm);
-    pico_lua_init(vm);
+    if (!pico_lua_init(vm)) {
+        return false;
+    }
+    return true;
 }
 
 bool pico_vm_load_cart(pico_vm_t* vm, const char* path) {
-    pico_vm_reset(vm);
+    if (!pico_vm_reset(vm)) {
+        snprintf(vm->error_msg, sizeof(vm->error_msg), "Failed to create Lua state");
+        return false;
+    }
     
     int lua_len = pico_cart_load(path, &vm->ram, vm->lua_code, 
                                   LUA_CODE_BUFFER_SIZE, &vm->cart_info);
@@ -109,7 +116,10 @@ bool pico_vm_load_cart(pico_vm_t* vm, const char* path) {
 }
 
 bool pico_vm_load_cart_mem(pico_vm_t* vm, const uint8_t* data, size_t len) {
-    pico_vm_reset(vm);
+    if (!pico_vm_reset(vm)) {
+        snprintf(vm->error_msg, sizeof(vm->error_msg), "Failed to create Lua state");
+        return false;
+    }
     
     int lua_len = pico_cart_load_mem(data, len, &vm->ram, vm->lua_code,
                                       LUA_CODE_BUFFER_SIZE, &vm->cart_info);
@@ -139,6 +149,8 @@ bool pico_vm_load_cart_mem(pico_vm_t* vm, const uint8_t* data, size_t len) {
 
 void pico_vm_unload_cart(pico_vm_t* vm) {
     pico_vm_stop(vm);
+    // A state that cannot be created leaves the VM without Lua, which is not
+    // fatal here: the cart is unloaded and the VM is not running.
     pico_vm_reset(vm);
     
     memset(&vm->cart_info, 0, sizeof(vm->cart_info));

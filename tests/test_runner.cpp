@@ -5,7 +5,10 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <libgen.h>
-#include <linux/limits.h>
+#include <limits.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 extern "C" {
 #include "pico_vm.h"

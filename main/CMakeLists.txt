@@ -29,7 +29,11 @@ set_source_files_properties(${Z8LUA_SOURCES} PROPERTIES LANGUAGE CXX)
 
 # z8lua compile options (applied only to z8lua sources)
 set_source_files_properties(${Z8LUA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O2;-fno-exceptions;-fno-rtti;-Wno-write-strings"
+    COMPILE_OPTIONS "-O2;-fno-exceptions;-fno-rtti;-Wno-write-strings;-Wno-implicit-fallthrough"
+)
+
+set_source_files_properties("Source/pico_png_cart.c" PROPERTIES
+    COMPILE_OPTIONS "-Wno-missing-field-initializers"
 )
 
 # z8lua needs longjmp for error handling since we can't use C++ exceptions

@@ -31,6 +31,13 @@ bool pico_lua_call_draw(pico_vm_t* vm);
 // Get last error message
 const char* pico_lua_get_error(pico_vm_t* vm);
 
+// Number of bytes that the Lua state currently occupies.
+// The counter is reset when a new state is created.
+size_t pico_lua_memory_used(void);
+
+// Highest number of bytes that the Lua state occupied since it was created.
+size_t pico_lua_memory_peak(void);
+
 #ifdef __cplusplus
 }
 #endif

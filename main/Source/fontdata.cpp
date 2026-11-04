@@ -133,7 +133,8 @@ std::string get_font_data() {
 }
 
 
-extern "C" uint8_t defaultFontBinaryData[2048] = {
+extern "C" {
+uint8_t defaultFontBinaryData[2048] = {
 // char 0 -- info about how to render font
 4, //0x5600 character width in pixels (can be more than 8, but only 8 pixels are drawn)
 8, //0x5601 character width for character 128 and above
@@ -408,3 +409,4 @@ extern "C" uint8_t defaultFontBinaryData[2048] = {
 8, 4, 99, 16, 8, 0, 0, 0, // char 254
 8, 16, 99, 4, 8, 0, 0, 0, // char 255
 };
+}

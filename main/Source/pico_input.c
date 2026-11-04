@@ -84,6 +84,11 @@ void pico_input_setup_touch(pico_input_t* input,
 void pico_input_update(pico_input_t* input) {
     for (int i = 0; i < PICO_MAX_PLAYERS; i++) {
         input->btn_prev[i] = input->btn_state[i];
+        input->btn_state[i] = input->keyboard_state[i] | input->touch_state[i] |
+                              input->trackball_state[i];
+        input->btnp_state[i] = input->press_latch[i] |
+                               (uint8_t)(input->btn_state[i] & ~input->btn_prev[i]);
+        input->press_latch[i] = 0;
     }
     
     // Sync with hardware state
@@ -98,9 +103,10 @@ void pico_input_touch(pico_input_t* input, bool pressed,
     input->touch_x = x;
     input->touch_y = y;
     
-    input->btn_state[0] &= ~(PICO_BTN_LEFT | PICO_BTN_RIGHT | 
-                              PICO_BTN_UP | PICO_BTN_DOWN |
-                              PICO_BTN_O | PICO_BTN_X | PICO_BTN_MENU);
+    // The state of the previous frame decides whether a button is newly pressed.
+    // The touch events repeat while the finger rests on the screen.
+    const uint8_t previous = input->touch_state[0];
+    input->touch_state[0] = 0;
     
     if (!pressed) return;
     
@@ -109,7 +115,11 @@ void pico_input_touch(pico_input_t* input, bool pressed,
             x < input->touch_zones[i].x + input->touch_zones[i].w &&
             y >= input->touch_zones[i].y &&
             y < input->touch_zones[i].y + input->touch_zones[i].h) {
-            input->btn_state[0] |= input->touch_zones[i].button;
+            const uint8_t button = input->touch_zones[i].button;
+            if ((previous & button) == 0) {
+                input->press_latch[0] |= button;
+            }
+            input->touch_state[0] |= button;
         }
     }
 }
@@ -119,10 +129,40 @@ void pico_input_set_button(pico_input_t* input, uint8_t player,
     if (player >= PICO_MAX_PLAYERS) return;
     
     if (pressed) {
-        input->btn_state[player] |= button;
+        // Only a button that was not held before is a press. Drivers that report
+        // the state of a key repeat the press for as long as the key is held,
+        // and that must not turn into a press edge in every frame.
+        if ((input->keyboard_state[player] & button) == 0) {
+            input->press_latch[player] |= button;
+        }
+        input->keyboard_state[player] |= button;
     } else {
-        input->btn_state[player] &= ~button;
+        input->keyboard_state[player] &= (uint8_t)~button;
     }
+}
+
+void pico_input_set_trackball_button(pico_input_t* input, uint8_t player,
+                                     uint8_t button, bool pressed) {
+    if (player >= PICO_MAX_PLAYERS) return;
+
+    if (pressed) {
+        if ((input->trackball_state[player] & button) == 0) {
+            input->press_latch[player] |= button;
+        }
+        input->trackball_state[player] |= button;
+    } else {
+        input->trackball_state[player] &= (uint8_t)~button;
+    }
+}
+
+void pico_input_reset(pico_input_t* input) {
+    memset(input->keyboard_state, 0, sizeof(input->keyboard_state));
+    memset(input->touch_state, 0, sizeof(input->touch_state));
+    memset(input->trackball_state, 0, sizeof(input->trackball_state));
+    memset(input->btn_state, 0, sizeof(input->btn_state));
+    memset(input->btn_prev, 0, sizeof(input->btn_prev));
+    memset(input->btnp_state, 0, sizeof(input->btnp_state));
+    memset(input->press_latch, 0, sizeof(input->press_latch));
 }
 
 bool pico_btn(pico_input_t* input, uint8_t button, uint8_t player) {
@@ -132,6 +172,5 @@ bool pico_btn(pico_input_t* input, uint8_t button, uint8_t player) {
 
 bool pico_btnp(pico_input_t* input, uint8_t button, uint8_t player) {
     if (player >= PICO_MAX_PLAYERS) return false;
-    return (input->btn_state[player] & button) != 0 &&
-           (input->btn_prev[player] & button) == 0;
+    return (input->btnp_state[player] & button) != 0;
 }

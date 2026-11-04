@@ -55,7 +55,9 @@ typedef struct {
 // Initialization
 bool pico_vm_init(pico_vm_t* vm);
 void pico_vm_shutdown(pico_vm_t* vm);
-void pico_vm_reset(pico_vm_t* vm);
+// Reset the VM for a new cart. Returns false when the Lua state cannot be
+// created, in which case the VM is left without a state and should not be run.
+bool pico_vm_reset(pico_vm_t* vm);
 
 // Cart Management
 bool pico_vm_load_cart(pico_vm_t* vm, const char* path);

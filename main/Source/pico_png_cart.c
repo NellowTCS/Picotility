@@ -132,7 +132,7 @@ static int inf_block(InfState* s, uint8_t* dst, size_t cap, size_t* pos,
 /* Main inflate: raw DEFLATE stream (no zlib header) */
 static int inflate_raw(const uint8_t* src, size_t src_len,
                        uint8_t* dst, size_t dst_cap, size_t* out_len) {
-    InfState s = { src, src_len, 0, 0, 0 };
+    InfState s = { .src = src, .len = src_len, .pos = 0, .bits = 0, .nbits = 0, .eof = 0 };
     size_t dpos = 0;
     int bfinal;
 
