@@ -34,7 +34,7 @@ jobs:
           target: ${{ matrix.platform }}
           command: python tactility.py build
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: picotility-${{ matrix.platform }}
           path: |
